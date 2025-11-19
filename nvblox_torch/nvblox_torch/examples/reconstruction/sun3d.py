@@ -10,12 +10,14 @@
 # its affiliates is strictly prohibited.
 #
 
-from typing import Optional, Dict
+from typing import Optional, Dict, Union
 import pathlib
 import argparse
 import torch
 from torch.utils.data.dataloader import DataLoader
 import sys
+import os
+import numpy as np
 
 from nvblox_torch.datasets.sun3d_dataset import Sun3dDataset
 from nvblox_torch.mapper import Mapper
@@ -71,7 +73,7 @@ def process_frame(idx: int,
                   mapper: Mapper,
                   data: Dict[str, torch.Tensor],
                   feature_extractor: Optional[RadioFeatureExtractor],
-                  visualizer: Optional[Visualizer] = None) -> None:
+                  visualizer: Optional[Union[Visualizer,  RerunVisualizer]] = None) -> None:
     """
     Process a single frame of SUN3D data.
 
@@ -105,7 +107,7 @@ def process_frame(idx: int,
     if visualizer is not None:
         mapper.update_color_mesh()
         color_mesh = mapper.get_color_mesh()
-        visualizer.visualize(color_mesh=color_mesh, feature_mesh=feature_mesh, camera_pose=pose)
+        visualizer.visualize(color_mesh=color_mesh, feature_mesh=feature_mesh, camera_pose=pose, img=rgb.detach().cpu().numpy())
 
 
 def main() -> int:
@@ -122,8 +124,9 @@ def main() -> int:
     """
     args = parse_args()
 
+    sun3dDataset = Sun3dDataset(root=args.dataset_path)
     # Create the dataset
-    dataloader = DataLoader(Sun3dDataset(root=args.dataset_path),
+    dataloader = DataLoader(sun3dDataset,
                             batch_size=1,
                             shuffle=False,
                             num_workers=0)
@@ -145,7 +148,8 @@ def main() -> int:
     visualizer = None
 
     if args.visualize:
-        visualizer = RerunVisualizer(deep_feature_embedding_dim=RadioFeatureExtractor().embedding_dim())
+        visualizer = RerunVisualizer(cam_intrinsics=sun3dDataset.camera_intrinsics, 
+                                     deep_feature_embedding_dim=RadioFeatureExtractor().embedding_dim())
 
     if args.deep_feature_mapping:
         feature_extractor = RadioFeatureExtractor()
