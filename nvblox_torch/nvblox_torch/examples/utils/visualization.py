@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import time
+import rerun as rr
 
 from nvblox_torch.visualization import get_open3d_coordinate_frame
 from nvblox_torch.mesh import FeatureMesh, ColorMesh
@@ -59,6 +60,168 @@ class ViewPointController:
         elif self._camera_params is not None:
             # Restore previous interactive view
             view_control.convert_from_pinhole_camera_parameters(self._camera_params, True)
+
+class RerunVisualizer:
+    """Rerun-based visualizer for 3D reconstruction with feature visualization via gRPC."""
+
+    frame_idx: int
+    embedding_dim: Optional[int]
+    pca_params: Optional[PCAParams]
+    color_bounds_initialized: bool
+
+    def __init__(self, deep_feature_embedding_dim: Optional[int] = None) -> None:
+        """Initialize Rerun visualizer with gRPC connection.
+
+        Args:
+            deep_feature_embedding_dim: Feature dimension for PCA projection
+        """
+        # Initialize Rerun (spawn=False for remote gRPC connection)
+        rr.init("nvblox_reconstruction", spawn=False)
+        server_uri = rr.serve_grpc()
+        print(f"Rerun viewer running at: {server_uri}")        
+
+        # Setup world coordinate frame
+        rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+
+        # Initialize state
+        self.frame_idx = 0
+        self.embedding_dim = deep_feature_embedding_dim
+        self.pca_params = None
+        self.color_bounds_initialized = False
+
+    def visualize(self,
+                  color_mesh: Optional[ColorMesh] = None,
+                  feature_mesh: Optional[FeatureMesh] = None,
+                  camera_pose: Optional[torch.Tensor] = None) -> None:
+        """Log meshes and camera pose to Rerun.
+
+        Args:
+            color_mesh: RGB mesh to visualize
+            feature_mesh: Feature mesh (projected to RGB via PCA)
+            camera_pose: 4x4 transform matrix (T_world_camera)
+        """
+        # Set timeline
+        rr.set_time("frame", sequence=self.frame_idx)
+
+        # Log color mesh
+        if color_mesh is not None:
+            vertices_np = color_mesh.vertices().cpu().numpy()
+            triangles_np = color_mesh.triangles().cpu().numpy()
+            colors_np = color_mesh.vertex_colors().cpu().numpy()
+
+            rr.log("world/color_mesh", rr.Mesh3D(
+                vertex_positions=vertices_np,
+                triangle_indices=triangles_np,
+                vertex_colors=colors_np
+            ))
+
+        # # Log feature mesh with PCA-projected colors
+        # if feature_mesh is not None:
+        #     feature_colors = self._get_normalized_colors_from_features(
+        #         feature_mesh.vertex_features()
+        #     )
+        #     vertices_np = feature_mesh.vertices().cpu().numpy()
+        #     triangles_np = feature_mesh.triangles().cpu().numpy()
+        #     colors_uint8 = (feature_colors * 255).astype(np.uint8)
+
+        #     rr.log("world/feature_mesh", rr.Mesh3D(
+        #         vertex_positions=vertices_np,
+        #         triangle_indices=triangles_np,
+        #         vertex_colors=colors_uint8
+        #     ))
+
+        # Log camera pose
+        if camera_pose is not None:
+            pose_np = camera_pose.cpu().numpy()
+
+            rr.log("world/camera", rr.Transform3D(
+                translation=pose_np[:3, 3],
+                mat3x3=pose_np[:3, :3]
+            ))
+
+        self.frame_idx += 1
+
+    def _apply_pca_return_projection(
+        self,
+        tensor_flat: torch.Tensor,
+        projection_matrix: Optional[torch.Tensor] = None,
+        lower_bound: Optional[torch.Tensor] = None,
+        upper_bound: Optional[torch.Tensor] = None,
+        num_iterations: int = 5,
+        target_dimension: int = 3,
+    ) -> Tuple[torch.Tensor, PCAParams]:
+        """Perform PCA on high-dimensional features to project to 3D RGB colors. """
+        # Modified from https://github.com/pfnet-research/distilled-feature-fields/blob/master/
+
+        if projection_matrix is None:
+            # Remove empty features when computing the basis
+            valid_mask = ~torch.all(tensor_flat == 0, axis=-1)
+            tensor_nonzero = tensor_flat[valid_mask]
+
+            mean = tensor_nonzero.mean(0)
+            with torch.no_grad():
+                _, _, pca_v = torch.pca_lowrank(tensor_nonzero - mean, niter=num_iterations)
+            projection_matrix = pca_v[:, :target_dimension]
+
+        low_rank = tensor_flat @ projection_matrix
+
+        if lower_bound is None:
+            lower_bound = torch.quantile(low_rank, 0.01, dim=0)
+        if upper_bound is None:
+            upper_bound = torch.quantile(low_rank, 0.99, dim=0)
+
+        low_rank = (low_rank - lower_bound) / (upper_bound - lower_bound)
+        low_rank = torch.clamp(low_rank, 0, 1)
+
+        return low_rank, (projection_matrix, lower_bound, upper_bound)
+
+    def _get_normalized_colors_from_features(self, features: torch.Tensor) -> npt.NDArray:
+        """Project high-dimensional features to normalized RGB colors using PCA."""
+        # Remove excess features if needed
+        assert self.embedding_dim is not None, \
+            'If visualizing deep features, embedding_dim must be provided to the constructor.'
+
+        if features.shape[-1] > self.embedding_dim:
+            features = features[..., :self.embedding_dim]
+
+        # Check if we have valid features
+        if features.shape[0] == 0:
+            return np.zeros((0, 3))
+
+        # Apply PCA with stored parameters if available
+        if not self.color_bounds_initialized:
+            # First frame - compute and store PCA params
+            features_pca, self.pca_params = self._apply_pca_return_projection(
+                features.float(),
+                num_iterations=10,
+                target_dimension=3
+            )
+            self.color_bounds_initialized = True
+        else:
+            # Use stored PCA params for consistent colors across frames
+            if self.pca_params is None:
+                raise ValueError('PCA params are not initialized')
+
+            projection_matrix, lower_bound, upper_bound = self.pca_params
+            features_pca = self._apply_pca_return_projection(
+                features.float(),
+                projection_matrix=projection_matrix,
+                lower_bound=lower_bound,
+                upper_bound=upper_bound,
+                target_dimension=3
+            )[0]
+
+        # Normalize to [0, 1] range
+        features_colors_normalized = cv2.normalize(
+            features_pca.cpu().detach().numpy(),
+            None,
+            alpha=0,
+            beta=1,
+            norm_type=cv2.NORM_MINMAX,
+            dtype=cv2.CV_64F
+        )
+
+        return features_colors_normalized
 
 
 class Visualizer:

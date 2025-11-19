@@ -20,7 +20,7 @@ import sys
 from nvblox_torch.datasets.sun3d_dataset import Sun3dDataset
 from nvblox_torch.mapper import Mapper
 from nvblox_torch.mapper_params import MapperParams, ProjectiveIntegratorParams
-from nvblox_torch.examples.utils.visualization import Visualizer
+from nvblox_torch.examples.utils.visualization import Visualizer, RerunVisualizer
 from nvblox_torch.examples.utils.feature_extraction import RadioFeatureExtractor
 
 # How often to integrate deep features.
@@ -145,7 +145,7 @@ def main() -> int:
     visualizer = None
 
     if args.visualize:
-        visualizer = Visualizer(deep_feature_embedding_dim=RadioFeatureExtractor().embedding_dim())
+        visualizer = RerunVisualizer(deep_feature_embedding_dim=RadioFeatureExtractor().embedding_dim())
 
     if args.deep_feature_mapping:
         feature_extractor = RadioFeatureExtractor()
