@@ -69,38 +69,35 @@ class RerunVisualizer:
     pca_params: Optional[PCAParams]
     color_bounds_initialized: bool
 
-    def __init__(self, 
-                 cam_intrinsics: Optional[np.ndarray] = None, 
-                 deep_feature_embedding_dim: Optional[int] = None) -> None:
+    def __init__(self, cam_intrinsics, deep_feature_embedding_dim: Optional[int] = None) -> None:
         """Initialize Rerun visualizer with gRPC connection.
 
         Args:
             deep_feature_embedding_dim: Feature dimension for PCA projection
         """
-        self.cam_intrinsics = cam_intrinsics
-        if cam_intrinsics is not None:
-            self.focal_length = cam_intrinsics[0,0]
-            self.cx_cy = (cam_intrinsics[0, 2], cam_intrinsics[1, 2])
-
+        self.K = cam_intrinsics
         # Initialize Rerun (spawn=False for remote gRPC connection)
         rr.init("nvblox_reconstruction", spawn=False)
         server_uri = rr.serve_grpc()
-        print(f"Rerun viewer running at: {server_uri}")        
+        rr.serve_web_viewer(connect_to=server_uri)
+
+        print(f"Rerun viewer running at: {server_uri}")
 
         # Setup world coordinate frame
-        rr.log("world", rr.ViewCoordinates.URF, static=True)
+        rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
 
         # Initialize state
         self.frame_idx = 0
         self.embedding_dim = deep_feature_embedding_dim
         self.pca_params = None
         self.color_bounds_initialized = False
+        self.vo_path = []
 
     def visualize(self,
                   color_mesh: Optional[ColorMesh] = None,
                   feature_mesh: Optional[FeatureMesh] = None,
                   camera_pose: Optional[torch.Tensor] = None, 
-                  img: Optional[np.ndarray] = None) -> None:
+                  image: Optional[np.ndarray] = None) -> None:
         """Log meshes and camera pose to Rerun.
 
         Args:
@@ -117,7 +114,7 @@ class RerunVisualizer:
             triangles_np = color_mesh.triangles().cpu().numpy()
             colors_np = color_mesh.vertex_colors().cpu().numpy()
 
-            rr.log("world/color_mesh", rr.Mesh3D(
+            rr.log("world/mesh", rr.Mesh3D(
                 vertex_positions=vertices_np,
                 triangle_indices=triangles_np,
                 vertex_colors=colors_np
@@ -141,12 +138,10 @@ class RerunVisualizer:
         # Log camera pose
         if camera_pose is not None:
             pose_np = camera_pose.cpu().numpy()
-            if self.cam_intrinsics is not None and img is not None:
-                rr.log("/world/camera", rr.Pinhole(resolution=(img.shape[1], img.shape[0]),
-                                            focal_length=self.focal_length,
-                                            principal_point=self.cx_cy,))
-                rr.log("world/camera/image", rr.Image(img))
-                
+            rr.log("world/camera", rr.Pinhole(focal_length=self.K[0, 0].item(), 
+                                              principal_point=(self.K[0, 2].item(), 
+                                                               self.K[1, 2].item())))
+            rr.log("world/camera/image", rr.Image(image))
             rr.log("world/camera", rr.Transform3D(
                 translation=pose_np[:3, 3],
                 mat3x3=pose_np[:3, :3]
